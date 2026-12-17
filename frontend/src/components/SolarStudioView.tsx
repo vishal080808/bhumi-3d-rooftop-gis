@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
+  ArrowRight,
   ArrowUp,
   BookmarkPlus,
   Check,
@@ -34,12 +35,18 @@ import type {
 import { exportRoofsAsCsv, exportRoofsAsGeoJson } from '../utils/exportRoofs';
 import { formatNumber, m2ToSqFt } from '../utils/geodesy';
 import {
+  computeCommunitySplit,
+  type FlatCounts,
+  type SplitMode,
+} from '../utils/communitySplit';
+import {
   computeSolarFeasibility,
   evaluateSmartGridRelay,
   evaluateSunlightFeasibility,
   formatInr,
   formatInrCompact,
 } from '../utils/solarEngineering';
+import { CostSplitPage } from './CostSplitPage';
 import { RooftopVisualPane } from './RooftopVisualPane';
 import { RulerTickSlider } from './RulerTickSlider';
 
@@ -76,9 +83,24 @@ export function SolarStudioView({
 
   const dominantSegment = solarInsights?.roofSegments?.[0];
 
-  // Scroll-linked transition state between Stage 1 (Rooftop Layout) and Stage 2 (Peak Hours)
+  // Scroll-linked transition state between Stage 1 (Rooftop Layout), Stage 2 (Peak Hours), and Horizontal Page 3 (Cost Split)
+  const studioViewportRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const stageTwoScrollRef = useRef<HTMLDivElement | null>(null);
+  const pageThreeWrapRef = useRef<HTMLDivElement | null>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
+  const [horizontalPage, setHorizontalPage] = useState<0 | 1>(0);
+  const peakSettledAtRef = useRef<number>(0);
+  const lastSlideAtRef = useRef<number>(0);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Page 3: Community Cost Split state
+  const [flats, setFlats] = useState<FlatCounts>({
+    bhk1: 10,
+    bhk2: 20,
+    bhk3: 10,
+  });
+  const [splitMode, setSplitMode] = useState<SplitMode>('fair');
 
   // Panel selection & Options drawer
   const [selectedPanelId, setSelectedPanelId] = useState<PanelOptionId>('1');
@@ -179,18 +201,99 @@ export function SolarStudioView({
     const maxScroll = el.scrollHeight - el.clientHeight;
     if (maxScroll <= 0) {
       setScrollProgress(0);
+      peakSettledAtRef.current = 0;
       return;
     }
     const p = Math.max(0, Math.min(1, el.scrollTop / maxScroll));
     setScrollProgress(p);
+    if (p >= 0.92) {
+      if (peakSettledAtRef.current === 0) {
+        peakSettledAtRef.current = Date.now();
+      }
+    } else {
+      peakSettledAtRef.current = 0;
+    }
   }, []);
 
-  const scrollToStage = useCallback((stage: 'rooftop' | 'peak') => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const targetTop = stage === 'peak' ? el.scrollHeight - el.clientHeight : 0;
-    el.scrollTo({ top: targetTop, behavior: 'smooth' });
-  }, []);
+  const scrollToStage = useCallback(
+    (stage: 'rooftop' | 'peak' | 'cost') => {
+      const el = scrollContainerRef.current;
+      lastSlideAtRef.current = Date.now();
+
+      if (stage === 'rooftop') {
+        setHorizontalPage(0);
+        if (el) el.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      if (stage === 'peak') {
+        setHorizontalPage(0);
+        if (el) {
+          el.scrollTo({
+            top: el.scrollHeight - el.clientHeight,
+            behavior: 'smooth',
+          });
+        }
+        return;
+      }
+
+      if (el) {
+        const maxTop = el.scrollHeight - el.clientHeight;
+        if (el.scrollTop < maxTop - 4) {
+          el.scrollTop = maxTop;
+          setScrollProgress(1);
+          peakSettledAtRef.current = Date.now();
+        }
+      }
+      setHorizontalPage(1);
+    },
+    []
+  );
+
+  // Native non-passive wheel handoff: vertical (Pages 1 <-> 2) -> horizontal (Pages 2 <-> 3)
+  useEffect(() => {
+    const container = studioViewportRef.current;
+    if (!container) return;
+
+    const handleWheel = (e: WheelEvent) => {
+      const now = Date.now();
+      if (now - lastSlideAtRef.current < 560) {
+        if (horizontalPage > 0) e.preventDefault();
+        return;
+      }
+
+      if (horizontalPage === 0) {
+        if (
+          scrollProgress >= 0.92 &&
+          e.deltaY > 14 &&
+          now - peakSettledAtRef.current > 320
+        ) {
+          const s2 = stageTwoScrollRef.current;
+          const atBottom =
+            !s2 || s2.scrollTop + s2.clientHeight >= s2.scrollHeight - 4;
+          if (atBottom) {
+            e.preventDefault();
+            lastSlideAtRef.current = now;
+            setHorizontalPage(1);
+          }
+        }
+        return;
+      }
+
+      if (horizontalPage === 1) {
+        const p3 = pageThreeWrapRef.current?.firstElementChild as HTMLElement | null;
+        const atTop = !p3 || p3.scrollTop <= 4;
+        if (e.deltaY < -14 && atTop) {
+          e.preventDefault();
+          lastSlideAtRef.current = now;
+          setHorizontalPage(0);
+        }
+      }
+    };
+
+    container.addEventListener('wheel', handleWheel, { passive: false });
+    return () => container.removeEventListener('wheel', handleWheel);
+  }, [horizontalPage, scrollProgress]);
 
   const selectedPanel = SOLAR_PANELS[selectedPanelId];
 
@@ -360,6 +463,24 @@ export function SolarStudioView({
     savedAt: new Date().toISOString(),
   };
 
+  const communitySplit = useMemo(
+    () =>
+      computeCommunitySplit({
+        totalSystemCostInr: feasibility.netCapexInr,
+        annualSavingsInr: feasibility.annualSavingsInr,
+        overallPaybackYears: feasibility.paybackYears,
+        flats,
+        mode: splitMode,
+      }),
+    [
+      feasibility.annualSavingsInr,
+      feasibility.netCapexInr,
+      feasibility.paybackYears,
+      flats,
+      splitMode,
+    ]
+  );
+
   // Scroll-linked transforms
   const stageOneOpacity = Math.max(0, 1 - scrollProgress * 1.45);
   const stageOneTranslateY = -scrollProgress * 46;
@@ -367,6 +488,12 @@ export function SolarStudioView({
   const stageTwoOpacity = Math.max(0, Math.min(1, (scrollProgress - 0.14) / 0.82));
   const stageTwoTranslateY = (1 - scrollProgress) * 52;
   const isPeakStageActive = scrollProgress > 0.5;
+  const activeNavStage: 'rooftop' | 'peak' | 'cost' =
+    horizontalPage === 1
+      ? 'cost'
+      : isPeakStageActive
+        ? 'peak'
+        : 'rooftop';
 
   return (
     <div className="fixed inset-0 z-40 flex flex-col bg-[#0B0D10] text-[#F3F4F6]">
@@ -397,28 +524,31 @@ export function SolarStudioView({
         {/* Section Scroll Switcher + Exports */}
         <div className="flex items-center gap-1.5 shrink-0">
           <div className="flex items-center border border-[#26292E] bg-[#0B0D10] text-[11px] font-mono-gis mr-1">
-            <button
-              type="button"
-              onClick={() => scrollToStage('rooftop')}
-              className={`px-2.5 py-1 cursor-pointer transition-colors ${
-                !isPeakStageActive
-                  ? 'bg-[#F59E0B] text-[#0B0D10] font-bold'
-                  : 'text-[#7D8590] hover:text-[#F3F4F6]'
-              }`}
-            >
-              Rooftop Layout
-            </button>
-            <button
-              type="button"
-              onClick={() => scrollToStage('peak')}
-              className={`px-2.5 py-1 border-l border-[#26292E] cursor-pointer transition-colors ${
-                isPeakStageActive
-                  ? 'bg-[#F59E0B] text-[#0B0D10] font-bold'
-                  : 'text-[#7D8590] hover:text-[#F3F4F6]'
-              }`}
-            >
-              Peak Hours
-            </button>
+            {(
+              [
+                ['rooftop', 'Rooftop Layout'],
+                ['peak', 'Peak Hours'],
+                ['cost', 'Cost Split'],
+              ] as const
+            ).map(([stageKey, label], idx) => {
+              const isActive = activeNavStage === stageKey;
+              return (
+                <button
+                  key={stageKey}
+                  type="button"
+                  onClick={() => scrollToStage(stageKey)}
+                  className={`px-2.5 py-1 cursor-pointer transition-colors ${
+                    idx > 0 ? 'border-l border-[#26292E]' : ''
+                  } ${
+                    isActive
+                      ? 'bg-[#F59E0B] text-[#0B0D10] font-bold'
+                      : 'text-[#7D8590] hover:text-[#F3F4F6]'
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
           </div>
 
           <button
@@ -463,12 +593,52 @@ export function SolarStudioView({
         </div>
       </header>
 
-      {/* Scroll-Driven Two-Stage Container (Swipe / Scroll Down for Peak Hours) */}
+      {/* Horizontal Slide Viewport: Panel 0 = Vertical (Rooftop / Peak Hours), Panel 1 = Cost Split */}
       <div
-        ref={scrollContainerRef}
-        onScroll={handleScroll}
-        className="relative flex-1 overflow-y-auto snap-y snap-mandatory gis-scroll"
+        ref={studioViewportRef}
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          if (t) touchStartRef.current = { x: t.clientX, y: t.clientY };
+        }}
+        onTouchEnd={(e) => {
+          const start = touchStartRef.current;
+          const t = e.changedTouches[0];
+          touchStartRef.current = null;
+          if (!start || !t) return;
+          const now = Date.now();
+          if (now - lastSlideAtRef.current < 560) return;
+
+          const dx = t.clientX - start.x;
+          const dy = t.clientY - start.y;
+          const isHorizSwipe = Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 45;
+          const isVertSwipe = Math.abs(dy) >= Math.abs(dx) && Math.abs(dy) > 45;
+
+          if (horizontalPage === 0 && scrollProgress >= 0.92) {
+            const s2 = stageTwoScrollRef.current;
+            const atBottom =
+              !s2 || s2.scrollTop + s2.clientHeight >= s2.scrollHeight - 4;
+            if ((isHorizSwipe && dx < 0) || (isVertSwipe && dy < 0 && atBottom)) {
+              lastSlideAtRef.current = now;
+              setHorizontalPage(1);
+            }
+          } else if (horizontalPage === 1) {
+            if ((isHorizSwipe && dx > 0) || (isVertSwipe && dy > 0)) {
+              lastSlideAtRef.current = now;
+              setHorizontalPage(0);
+            }
+          }
+        }}
+        className="relative flex-1 overflow-hidden"
       >
+        {/* PANEL 0: Existing Scroll-Driven Two-Stage Container (Page 1 Rooftop <-> Page 2 Peak Hours) */}
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          style={{ transform: `translate3d(${-horizontalPage * 100}%, 0, 0)` }}
+          className={`absolute inset-0 overflow-y-auto snap-y snap-mandatory gis-scroll transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            horizontalPage === 0 ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
         {/* Scroll Track (200% height with 2 snap stops) */}
         <div className="relative h-[200%] w-full">
           <div className="h-1/2 w-full snap-start pointer-events-none" />
@@ -970,6 +1140,7 @@ export function SolarStudioView({
 
             {/* STAGE 2: Dedicated Peak Hours & Site Sunlight View (Scroll/Swipe Reveal) */}
             <div
+              ref={stageTwoScrollRef}
               className={`absolute inset-0 bg-[#0B0D10] overflow-y-auto gis-scroll p-5 sm:p-6 ${
                 isPeakStageActive ? 'pointer-events-auto' : 'pointer-events-none'
               }`}
@@ -1231,9 +1402,43 @@ export function SolarStudioView({
                     </div>
                   </section>
                 </div>
+
+                {/* Subtle Bottom Scroll Cue to Page 3 (Cost Split) */}
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => scrollToStage('cost')}
+                    className="px-5 py-2.5 bg-[#111418] hover:bg-[#171B22] border border-[#26292E] text-xs font-mono-gis text-[#F3F4F6] flex items-center gap-2 cursor-pointer transition-colors"
+                  >
+                    <span>Scroll for Cost Split</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-[#F59E0B]" />
+                  </button>
+                </div>
               </div>
             </div>
           </div>
+        </div>
+        </div>
+
+        {/* PANEL 1: Page 3 — Cost Split (Multi-Resident Fair Sharing) */}
+        <div
+          ref={pageThreeWrapRef}
+          style={{ transform: `translate3d(${(1 - horizontalPage) * 100}%, 0, 0)` }}
+          className={`absolute inset-0 transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+            horizontalPage === 1 ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
+          <CostSplitPage
+            totalSystemCostInr={feasibility.netCapexInr}
+            annualGenerationKwh={feasibility.annualGenerationKwh}
+            annualSavingsInr={feasibility.annualSavingsInr}
+            paybackYears={feasibility.paybackYears}
+            flats={flats}
+            splitMode={splitMode}
+            splitSummary={communitySplit}
+            onChangeFlats={setFlats}
+            onChangeSplitMode={setSplitMode}
+          />
         </div>
       </div>
     </div>
