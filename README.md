@@ -1,5 +1,7 @@
 # BHUMI 3D — India 3D Urban Building & Solar Rooftop Explorer
 
+**Live Website:** https://vishal080808.github.io/bhumi-3d-rooftop-gis/
+
 Interactive 3D architectural GIS & rooftop solar engineering studio for India, organized into `frontend/`, `backend/`, and `env/`.
 
 ## Structure
