@@ -27,7 +27,7 @@ function tariffBackendPlugin(): Plugin {
 
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || '/',
-  envDir: '../env',
+  envDir: process.env.VITE_SKIP_ENV === '1' ? false : '../env',
   plugins: [react(), tailwindcss(), tariffBackendPlugin()],
   server: {
     port: 5173,
